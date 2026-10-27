@@ -1,8 +1,6 @@
-Ref: https://huggingface.co/nasa-ibm-ai4science/NASA-IBM-Lunar-Foundation-Model/blob/main/NI_LFM_Technical_Report.pdf
+# SomBench-to-CMS Integration
 
-# SomBench-to-CMS Integration: Concise Assessment
-
-## Bottom line
+## Summary
 
 Serving selected SomBench products to CMS is feasible in principle, but the proposed workflows are architecture suggestions—not validated end-to-end solutions. The main risks are lunar CRS alignment, conversion quality, raster type (imagery versus terrain elevation), and compatibility between CMS and the chosen map-service protocol.
 
