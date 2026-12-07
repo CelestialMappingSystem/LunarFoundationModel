@@ -24,7 +24,7 @@ SomBench tile files (per the SomBench dataset card and data paper):
   * global attributes: "crs" (WKT), "pix_res_x", "pix_res_y", "band_names"
 
 Concerning the command line arguments... 
-note that all but "tile" and "warp" take the Parquet catalog as input.
+note that all but "tile", "warp", and "preview" take the Parquet catalog as input.
 
   inspect     summarize the catalog and report which tile files are present
   validate    check the catalog's projected bounds against its lat/lon corners
@@ -34,9 +34,43 @@ note that all but "tile" and "warp" take the Parquet catalog as input.
   mosaic      convert the selected tiles and mosaic them per projection zone
   tile        convert one netCDF tile file
   warp        reproject a GeoTIFF to a lunar geographic CRS (IAU_2015:30100)
+  preview     create a contrast-stretched 8-bit copy for image display
 
 Requires: numpy, pandas, pyarrow, pyproj, rasterio
 Also, for reading tiles : xarray, h5netcdf, hdf5plugin
+
+
+Run these commands from the project folder. Each command includes a short description.
+
+# Download the NAC catalog
+Invoke-WebRequest "https://huggingface.co/datasets/nasa-ibm-ai4science/Sombench-pretraining-data/resolve/main/NAC_HighRes/NAC_HighRes.parquet" -OutFile "NAC_HighRes.parquet" 
+
+# Summarize the catalog and check which tile files are local
+python sombench_to_geotiff.py inspect NAC_HighRes.parquet 
+
+# Download the catalog's NAC tiles
+python sombench_to_geotiff.py fetch NAC_HighRes.parquet --modalities NAC 
+
+# Confirm the NAC tiles are present
+python sombench_to_geotiff.py inspect NAC_HighRes.parquet 
+
+# Convert NAC tiles to GeoTIFFs in their native projections
+python sombench_to_geotiff.py convert NAC_HighRes.parquet --modalities NAC --out_dir output_nac 
+
+# Reproject to lunar geographic coordinates with nearest-neighbor sampling to retain source values
+python sombench_to_geotiff.py warp output_nac\\nac\\M189321511_r15560_c2424.tif output_nac\\nac\\M189321511_r15560_c2424_lunar_geographic_test.tif --categorical
+
+# Make a contrast-stretched display copy; use the original for science data
+python sombench_to_geotiff.py preview output_nac\\nac\\M189321511_r15560_c2424_lunar_geographic_test.tif output_nac\\nac\\M189321511_r15560_c2424_preview.tif
+
+# EK (11/24/26): Interactive, single-command recursive CMS batch conversion.
+# Batch convert all SomBench tiles in a user-prompted folder to GeoTIFFs for CMS
+# Open a source-folder dialog and an output-folder dialog:
+python sombench_to_geotiff.py batch
+
+# Create a display-only image copy without changing scientific source values.
+python "C:\\path\\to\\sombench_to_geotiff.py" preview "C:\\path\\to\\input_lunar_geographic.tif" "C:\\path\\to\\output_cms_preview.tif"
+
 """
 
 import argparse
@@ -47,6 +81,9 @@ import re
 import sys
 import urllib.request
 from xml.sax.saxutils import escape
+
+# EK (11/24/26): Allow lunar source CRSs to reprojection to geographic longitude/latitude previews.
+os.environ["PROJ_IGNORE_CELESTIAL_BODY"] = "YES"
 
 import numpy as np
 import pandas as pd
@@ -601,6 +638,521 @@ def warp(src_path, dst_path, dst_crs=GEOGRAPHIC_MOON, categorical=False):
     return dst_path
 
 
+# EK (11/20/26): Validate a CMS-compatible RGB preview and report GDAL/Rasterio facts.
+def validate_preview(dst_path, west, south, east, north, tol=1e-9):
+    import rasterio
+
+    with rasterio.open(dst_path) as dst:
+        if dst.count != 3:
+            raise ValueError(f"{dst_path}: expected 3 bands, found {dst.count}")
+        if dst.dtypes != ("uint8", "uint8", "uint8"):
+            raise ValueError(f"{dst_path}: expected uint8 RGB, found {dst.dtypes}")
+        if dst.crs is None or not dst.crs.is_geographic:
+            raise ValueError(f"{dst_path}: expected a geographic CRS")
+        if dst.crs.to_epsg() != 4326:
+            raise ValueError(f"{dst_path}: expected EPSG:4326, found {dst.crs}")
+        if dst.transform.b != 0 or dst.transform.d != 0:
+            raise ValueError(f"{dst_path}: geotransform is rotated")
+        if dst.transform.e >= 0:
+            raise ValueError(f"{dst_path}: geotransform is not north-up")
+
+        actual = dst.bounds
+        expected = (west, south, east, north)
+        actual_tuple = (actual.left, actual.bottom, actual.right, actual.top)
+        if max(abs(a - b) for a, b in zip(actual_tuple, expected)) > tol:
+            raise ValueError(
+                f"{dst_path}: bounds {actual_tuple} do not match sector {expected}")
+
+        rgb = dst.read()
+        if not np.any(rgb):
+            raise ValueError(f"{dst_path}: no rendered nonzero pixel")
+        if dst.nodata not in (0, None):
+            raise ValueError(f"{dst_path}: unexpected nodata value {dst.nodata}")
+
+        print("Rasterio preview validation:")
+        print(f"  CRS: {dst.crs}")
+        print(f"  EPSG: {dst.crs.to_epsg()}")
+        print(f"  Size: {dst.width} x {dst.height}")
+        print(f"  Bounds: left={actual.left:.12f}, bottom={actual.bottom:.12f}, "
+              f"right={actual.right:.12f}, top={actual.top:.12f}")
+        print(f"  Dtype/count/nodata: {dst.dtypes[0]} / {dst.count} / {dst.nodata}")
+        print(f"  Compression: {dst.profile.get('compress')}")
+        print(f"  Layout: {dst.profile.get('tiled')}; "
+              f"block={dst.profile.get('blockxsize')}x{dst.profile.get('blockysize')}")
+        print(f"  Overviews: {dst.overviews(1)}")
+        print(f"  Geotransform: {dst.transform}")
+
+    import shutil
+    import subprocess
+    gdalinfo = shutil.which("gdalinfo")
+    if gdalinfo:
+        subprocess.run([gdalinfo, dst_path], check=True)
+    else:
+        print("  GDAL gdalinfo: unavailable on PATH; Rasterio validation used.")
+    return True
+
+
+# EK (11/20/26): Create a display-only RGB preview without changing scientific source values.
+def create_display_preview(src_path, dst_path, low_percentile=2.0,
+                           high_percentile=98.0, sector=None, self_test=False,
+                           metadata_tags=None):
+    """Write a CMS-compatible RGB 8-bit EPSG:4326 preview and matching PNG."""
+    import rasterio
+    from rasterio.enums import ColorInterp
+    from rasterio.transform import Affine
+    from rasterio.warp import reproject, Resampling, transform_bounds
+    from rasterio.crs import CRS
+    from rasterio.enums import Resampling as OverviewResampling
+
+    if not (math.isfinite(low_percentile) and math.isfinite(high_percentile)
+            and 0.0 <= low_percentile < high_percentile <= 100.0):
+        raise ValueError("percentiles must satisfy 0 <= low < high <= 100")
+    if os.path.abspath(src_path) == os.path.abspath(dst_path):
+        raise ValueError("preview destination must differ from the source file")
+
+    try:
+        with rasterio.open(src_path) as src:
+            if src.count != 1:
+                raise ValueError(f"{src_path}: display preview requires exactly one raster band")
+
+            masked = src.read(1, masked=True)
+            values = np.asarray(masked.data, dtype=np.float64)
+            valid = ~np.ma.getmaskarray(masked) & np.isfinite(values)
+            if not valid.any():
+                raise ValueError(f"{src_path}: no valid pixels to stretch")
+
+            low, high = np.percentile(values[valid], [low_percentile, high_percentile])
+            if not high > low:
+                raise ValueError(f"{src_path}: selected percentile range has no contrast")
+
+            gray = np.zeros(values.shape, dtype=np.uint8)
+            scaled = np.clip((values[valid] - low) / (high - low), 0.0, 1.0)
+            gray[valid] = (np.rint(scaled * 254.0).astype(np.uint8) + np.uint8(1))
+
+            dst_crs = CRS.from_epsg(4326)
+            if sector is not None:
+                left, bottom, right, top = sector
+            elif src.crs is not None and src.crs.is_geographic:
+                left, bottom, right, top = (
+                    src.bounds.left, src.bounds.bottom,
+                    src.bounds.right, src.bounds.top)
+            else:
+                left, bottom, right, top = transform_bounds(
+                    src.crs, dst_crs, *src.bounds, densify_pts=101)
+            if not (right > left and top > bottom):
+                raise ValueError(f"{src_path}: transformed preview sector is empty")
+
+            width, height = src.width, src.height
+            pixel_width = (right - left) / width
+            pixel_height = (top - bottom) / height
+            dst_transform = Affine(pixel_width, 0.0, left,
+                                   0.0, -pixel_height, top)
+
+            gray_target = np.zeros((height, width), dtype=np.uint8)
+            if src.crs is not None and src.crs.is_geographic:
+                src_bounds = (src.bounds.left, src.bounds.bottom,
+                              src.bounds.right, src.bounds.top)
+                dst_bounds = (left, bottom, right, top)
+                if max(abs(a - b) for a, b in zip(src_bounds, dst_bounds)) > 1e-9:
+                    raise ValueError(
+                        f"{src_path}: geographic source bounds do not match the requested "
+                        f"EPSG:4326 sector")
+                gray_target[:] = gray
+            else:
+                reproject(
+                    source=gray,
+                    destination=gray_target,
+                    src_transform=src.transform,
+                    src_crs=src.crs,
+                    dst_transform=dst_transform,
+                    dst_crs=dst_crs,
+                    src_nodata=0,
+                    dst_nodata=0,
+                    resampling=Resampling.nearest,
+                )
+            rgb = np.repeat(gray_target[np.newaxis, :, :], 3, axis=0)
+
+            os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+            # EK (11/24/26): Preserve nodata=0 only when the source explicitly defines zero as missing.
+            profile = dict(
+                driver="GTiff", height=height, width=width, count=3, dtype="uint8",
+                crs=dst_crs, transform=dst_transform,
+                nodata=0 if src.nodata == 0 else None,
+                compress="deflate", predictor=2, tiled=True,
+                blockxsize=256, blockysize=256, photometric="RGB",
+            )
+            with rasterio.open(dst_path, "w", **profile) as dst:
+                dst.write(rgb)
+                dst.colorinterp = (ColorInterp.red, ColorInterp.green, ColorInterp.blue)
+                for band_number, name in enumerate(("red", "green", "blue"), start=1):
+                    dst.set_band_description(band_number, name)
+                tags = src.tags()
+                tags.update(
+                    SOURCE="SomBench",
+                    PREVIEW_TYPE="CMS_RGB",
+                    CRS_TARGET="EPSG:4326",
+                    DISPLAY_STRETCH="linear_percentile",
+                    DISPLAY_LOW_PERCENTILE=str(low_percentile),
+                    DISPLAY_HIGH_PERCENTILE=str(high_percentile),
+                    STRETCH_LOW_VALUE=str(float(low)),
+                    STRETCH_HIGH_VALUE=str(float(high)),
+                    PREVIEW_OF=os.path.basename(src_path),
+                )
+                if metadata_tags:
+                    tags.update({str(k): str(v) for k, v in metadata_tags.items()})
+                dst.update_tags(**tags)
+                # EK (11/24/26): Build only overview levels supported by the preview dimensions.
+                overview_levels = [level for level in (2, 4, 8)
+                                   if min(width, height) >= level * 2]
+                if overview_levels:
+                    dst.build_overviews(overview_levels, OverviewResampling.nearest)
+                dst.update_tags(ns="rio_overview", resampling="nearest")
+
+        validate_preview(dst_path, left, bottom, right, top)
+
+        png_path = os.path.splitext(dst_path)[0] + ".png"
+        png_profile = dict(driver="PNG", height=height, width=width,
+                           count=3, dtype="uint8")
+        with rasterio.open(png_path, "w", **png_profile) as png:
+            png.write(rgb)
+            png.colorinterp = (ColorInterp.red, ColorInterp.green, ColorInterp.blue)
+            for band_number, name in enumerate(("red", "green", "blue"), start=1):
+                png.set_band_description(band_number, name)
+
+        # EK (11/24/26): Validate every preview pair, not only when self-test is requested.
+        with rasterio.open(dst_path) as tiff, rasterio.open(png_path) as png:
+            tiff_rgb = tiff.read()
+            png_rgb = png.read()
+            if tiff_rgb.shape != png_rgb.shape:
+                raise ValueError(
+                    f"preview pixel coverage differs: TIFF {tiff_rgb.shape}, "
+                    f"PNG {png_rgb.shape}")
+            if not np.array_equal(tiff_rgb, png_rgb):
+                raise ValueError("preview TIFF and PNG samples differ")
+            if self_test:
+                print("Preview/PNG self-test: PASS")
+                print(f"  Identical RGB arrays: {tiff_rgb.shape}")
+                print(f"  TIFF bounds: {tiff.bounds}")
+                print(f"  PNG coverage: {png.width} x {png.height}; "
+                      f"matching TIFF sector {left:.12f},{bottom:.12f},"
+                      f"{right:.12f},{top:.12f}")
+
+        print(f"display preview -> {dst_path} (EPSG:4326 RGB uint8, "
+              f"bounds {left:.12f},{bottom:.12f},{right:.12f},{top:.12f}; "
+              f"stretch values {low:.6g} to {high:.6g})")
+        print(f"matching PNG -> {png_path}")
+        return dst_path
+    except Exception as exc:
+        print(f"warning: TIFF compatibility preview conversion failed: {exc}", file=sys.stderr)
+        print("PNG/KML display paths should remain usable; no science raster was changed.",
+              file=sys.stderr)
+        return None
+
+
+# EK (11/24/26): Discover SomBench tiles recursively for CMS batch conversion.
+def discover_sombench_tiles(input_dir):
+    input_dir = os.path.abspath(input_dir)
+    if not os.path.isdir(input_dir):
+        raise ValueError(f"input directory does not exist: {input_dir}")
+    supported = (".nc", ".nc4", ".h5", ".hdf5", ".tif", ".tiff")
+    discovered = []
+    for root, dirs, files in os.walk(input_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", ".git"}]
+        for name in sorted(files):
+            lower = name.lower()
+            path = os.path.join(root, name)
+            if lower.endswith(supported) and "_lunar_geographic_preview" not in lower:
+                if lower.endswith((".png", ".jpg", ".jpeg")):
+                    continue
+                discovered.append(path)
+    return discovered
+
+
+# EK (11/24/26): Parse SomBench product, row, and column identifiers from tile names.
+def parse_tile_identifier(path):
+    name = os.path.splitext(os.path.basename(path))[0]
+    match = re.search(r"(M[^_]+)_r([^_]+)_c([^_.]+)", name, re.IGNORECASE)
+    if match:
+        product, row, col = match.group(1), match.group(2), match.group(3)
+        return product.upper(), row, col
+    match = re.search(r"M[^_]+", name, re.IGNORECASE)
+    return (match.group(0).upper() if match else "UNKNOWN", "UNKNOWN", "UNKNOWN")
+
+
+def preview_metadata(path, modality=None):
+    product, row, col = parse_tile_identifier(path)
+    parent = os.path.basename(os.path.dirname(path))
+    if modality is None:
+        modality = parent if parent.lower() not in {"", ".", "tiles"} else "UNKNOWN"
+    missing = [name for name, value in (
+        ("PRODUCT_ID", product), ("ROW", row), ("COL", col), ("MODALITY", modality)
+    ) if value == "UNKNOWN"]
+    if missing:
+        print(f"warning: {path}: missing source metadata: {', '.join(missing)}",
+              file=sys.stderr)
+    return product, row, col, modality
+
+
+# EK (11/24/26): Write optional KML ground overlay for a CMS display preview.
+def write_preview_kml(preview_tif, preview_png, left, bottom, right, top,
+                      product, row, col, modality):
+    stem = os.path.splitext(preview_tif)[0]
+    if stem.endswith("_lunar_geographic_preview"):
+        stem = stem[:-len("_lunar_geographic_preview")]
+    kml_path = stem + "_lunar_geographic_ground_overlay.kml"
+    name = f"M{product.lstrip('M')}_r{row}_c{col}_lunar_geographic_preview"
+    png_name = os.path.basename(preview_png)
+    kml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<kml xmlns="http://www.opengis.net/kml/2.2"><GroundOverlay>'
+        f'<name>{escape(name)}</name>'
+        f'<Icon><href>{escape(png_name)}</href></Icon>'
+        f'<LatLonBox><north>{top:.12f}</north><south>{bottom:.12f}</south>'
+        f'<east>{right:.12f}</east><west>{left:.12f}</west>'
+        '<rotation>0</rotation></LatLonBox>'
+        '</GroundOverlay></kml>\n'
+    )
+    with open(kml_path, "w", encoding="utf-8") as f:
+        f.write(kml)
+    print(f"KML ground overlay -> {kml_path}")
+    return kml_path
+
+
+# EK (11/24/26): Create a projected/netCDF display preview without routing it through elevation tools.
+def create_preview_from_array(src_path, dst_path, data, transform, crs,
+                              low_percentile=2.0, high_percentile=98.0,
+                              metadata_tags=None):
+    import rasterio
+    from rasterio.crs import CRS
+    from rasterio.enums import ColorInterp, Resampling
+    from rasterio.transform import Affine
+    from rasterio.warp import reproject, transform_bounds
+
+    if data.ndim == 3:
+        data = data[0]
+    values = np.asarray(data, dtype=np.float64)
+    valid = np.isfinite(values)
+    if not np.any(valid):
+        raise ValueError(f"{src_path}: no valid pixels to stretch")
+    low, high = np.percentile(values[valid], [low_percentile, high_percentile])
+    if not high > low:
+        raise ValueError(f"{src_path}: selected percentile range has no contrast")
+
+    gray = np.zeros(values.shape, dtype=np.uint8)
+    scaled = np.clip((values[valid] - low) / (high - low), 0.0, 1.0)
+    gray[valid] = np.rint(scaled * 254.0).astype(np.uint8) + np.uint8(1)
+
+    dst_crs = CRS.from_epsg(4326)
+    if crs is not None and crs.is_geographic:
+        try:
+            if crs.to_epsg() == 4326:
+                left, bottom, right, top = rasterio.transform.array_bounds(
+                    values.shape[0], values.shape[1], transform)
+            else:
+                left, bottom, right, top = transform_bounds(
+                    crs, dst_crs, *rasterio.transform.array_bounds(
+                        values.shape[0], values.shape[1], transform),
+                    densify_pts=101)
+        except Exception:
+            left, bottom, right, top = transform_bounds(
+                crs, dst_crs, *rasterio.transform.array_bounds(
+                    values.shape[0], values.shape[1], transform),
+                densify_pts=101)
+    else:
+        left, bottom, right, top = transform_bounds(
+            crs, dst_crs, *rasterio.transform.array_bounds(
+                values.shape[0], values.shape[1], transform),
+            densify_pts=101)
+
+    width, height = values.shape[1], values.shape[0]
+    dst_transform = Affine((right - left) / width, 0.0, left,
+                           0.0, -(top - bottom) / height, top)
+    gray_target = np.zeros((height, width), dtype=np.uint8)
+
+    if crs is not None and crs.to_epsg() == 4326:
+        expected = rasterio.transform.array_bounds(height, width, transform)
+        if max(abs(a - b) for a, b in zip(expected, (left, bottom, right, top))) > 1e-9:
+            raise ValueError(f"{src_path}: EPSG:4326 source bounds do not match preview sector")
+        gray_target[:] = gray
+    else:
+        reproject(source=gray, destination=gray_target,
+                  src_transform=transform, src_crs=crs,
+                  dst_transform=dst_transform, dst_crs=dst_crs,
+                  src_nodata=0, dst_nodata=0,
+                  resampling=Resampling.nearest)
+
+    rgb = np.repeat(gray_target[np.newaxis, :, :], 3, axis=0)
+    os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+    profile = dict(driver="GTiff", height=height, width=width, count=3,
+                   dtype="uint8", crs=dst_crs, transform=dst_transform,
+                   nodata=None, compress="deflate", predictor=2, tiled=True,
+                   blockxsize=256, blockysize=256, photometric="RGB")
+    with rasterio.open(dst_path, "w", **profile) as dst:
+        dst.write(rgb)
+        dst.colorinterp = (ColorInterp.red, ColorInterp.green, ColorInterp.blue)
+        for band_number, name in enumerate(("red", "green", "blue"), start=1):
+            dst.set_band_description(band_number, name)
+        tags = dict(metadata_tags or {})
+        tags.update(SOURCE="SomBench", SOURCE_FILE=os.path.basename(src_path),
+                    PREVIEW_TYPE="CMS_RGB", CRS_TARGET="EPSG:4326",
+                    DISPLAY_STRETCH="linear_percentile",
+                    DISPLAY_LOW_PERCENTILE=str(low_percentile),
+                    DISPLAY_HIGH_PERCENTILE=str(high_percentile),
+                    STRETCH_LOW_VALUE=str(float(low)),
+                    STRETCH_HIGH_VALUE=str(float(high)),
+                    PREVIEW_OF=os.path.basename(src_path))
+        dst.update_tags(**tags)
+        overview_levels = [level for level in (2, 4, 8)
+                           if min(width, height) >= level * 2]
+        if overview_levels:
+            dst.build_overviews(overview_levels, Resampling.nearest)
+        dst.update_tags(ns="rio_overview", resampling="nearest")
+
+    png_path = os.path.splitext(dst_path)[0] + ".png"
+    with rasterio.open(png_path, "w", driver="PNG", height=height, width=width,
+                        count=3, dtype="uint8") as png:
+        png.write(rgb)
+        png.colorinterp = (ColorInterp.red, ColorInterp.green, ColorInterp.blue)
+
+    validate_preview(dst_path, left, bottom, right, top)
+    with rasterio.open(dst_path) as tiff, rasterio.open(png_path) as png:
+        if tiff.width != png.width or tiff.height != png.height:
+            raise ValueError("preview TIFF and PNG dimensions differ")
+        if not np.array_equal(tiff.read(), png.read()):
+            raise ValueError("preview TIFF and PNG RGB arrays differ")
+    return dst_path, png_path
+
+
+# EK (11/24/26): Open Windows directory-selection dialogs for interactive batch conversion.
+def prompt_batch_directories(input_dir=None, out_dir=None):
+    if input_dir and out_dir:
+        return os.path.abspath(input_dir), os.path.abspath(out_dir)
+
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except Exception as exc:
+        raise RuntimeError(
+            "folder-selection dialogs are unavailable; provide input_dir and out_dir "
+            "as command arguments") from exc
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        if not input_dir:
+            input_dir = filedialog.askdirectory(
+                parent=root, title="Select the SomBench input tile folder")
+        if not out_dir:
+            out_dir = filedialog.askdirectory(
+                parent=root, title="Select the CMS preview output folder")
+    finally:
+        root.destroy()
+
+    if not input_dir:
+        raise ValueError("SomBench input folder selection was cancelled")
+    if not out_dir:
+        raise ValueError("CMS preview output folder selection was cancelled")
+    return os.path.abspath(input_dir), os.path.abspath(out_dir)
+
+
+# EK (11/24/26): Batch-discover, preview, and summarize SomBench tiles recursively.
+def batch_sombench_tiles(input_dir, out_dir, low_percentile=2.0,
+                         high_percentile=98.0, write_kml=True):
+    import rasterio
+
+    sources = discover_sombench_tiles(input_dir)
+    print(f"Batch input: {os.path.abspath(input_dir)}")
+    print(f"Total tiles discovered: {len(sources)}")
+    # EK (11/24/26): Report an empty batch clearly instead of returning a misleading success.
+    if not sources:
+        print("  Successfully processed: 0")
+        print("  Warnings: 0")
+        print("  Failures: 0")
+        print("No supported SomBench tile files were found beneath the selected input folder.",
+              file=sys.stderr)
+        return 0, 0, 0
+
+    identifiers = {}
+    warnings = 0
+    duplicate_paths = set()
+    for path in sources:
+        product, row, col, _ = preview_metadata(path)
+        key = (product, row, col)
+        if "UNKNOWN" in key:
+            continue
+        if key in identifiers:
+            duplicate_paths.update((identifiers[key], path))
+            warnings += 1
+            print(f"warning: duplicate tile identifier {product}/r{row}/c{col}: "
+                  f"{identifiers[key]} and {path}", file=sys.stderr)
+        else:
+            identifiers[key] = path
+
+    successful = failed = 0
+    for index, path in enumerate(sources, start=1):
+        product, row, col, modality = preview_metadata(path)
+        if "UNKNOWN" in (product, row, col, modality):
+            warnings += 1
+        print(f"[{index}/{len(sources)}] processing {path}")
+        key = (product, row, col)
+        try:
+            if duplicate_paths and path in duplicate_paths:
+                rel = os.path.relpath(path, os.path.abspath(input_dir))
+                safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.dirname(rel))
+                destination_dir = os.path.join(out_dir, "_duplicates", safe)
+            else:
+                destination_dir = out_dir
+            os.makedirs(destination_dir, exist_ok=True)
+            stem = f"M{product.lstrip('M')}_r{row}_c{col}_lunar_geographic_preview"
+            dst = os.path.join(destination_dir, stem + ".tif")
+
+            tags = {
+                "SOURCE": "SomBench",
+                "SOURCE_FILE": os.path.relpath(path, os.path.abspath(input_dir)).replace("\\", "/"),
+                "PRODUCT_ID": product,
+                "ROW": row,
+                "COL": col,
+                "MODALITY": modality,
+            }
+            lower = path.lower()
+            if lower.endswith((".nc", ".nc4", ".h5", ".hdf5")):
+                data, transform, crs, names = read_tile(path)
+                if data.shape[0] > 1:
+                    warnings += 1
+                    print(f"warning: {path}: multi-band source; using band 1 "
+                          f"({names[0] if names else 'band_1'}) for RGB preview",
+                          file=sys.stderr)
+                dst, png = create_preview_from_array(
+                    path, dst, data, transform, crs,
+                    low_percentile, high_percentile, tags)
+            else:
+                dst = create_display_preview(
+                    path, dst, low_percentile, high_percentile,
+                    self_test=True, metadata_tags=tags)
+                if dst is None:
+                    raise RuntimeError("TIFF preview conversion failed")
+                png = os.path.splitext(dst)[0] + ".png"
+
+            successful += 1
+            if write_kml:
+                with rasterio.open(dst) as preview:
+                    left, bottom, right, top = (preview.bounds.left, preview.bounds.bottom,
+                                                preview.bounds.right, preview.bounds.top)
+                write_preview_kml(dst, png, left, bottom, right, top,
+                                  product, row, col, modality)
+        except Exception as exc:
+            failed += 1
+            print(f"FAIL {path}: {exc}", file=sys.stderr)
+
+    print("Batch summary:")
+    print(f"  Total tiles discovered: {len(sources)}")
+    print(f"  Successfully processed: {successful}")
+    print(f"  Warnings: {warnings}")
+    print(f"  Failures: {failed}")
+    return successful, warnings, failed
+
+
 # ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
@@ -657,6 +1209,31 @@ def main():
     p.add_argument("--categorical", action="store_true",
                    help="nearest-neighbor resampling for class or mask layers")
 
+    # EK (11/20/26): Expose the separate display-preview conversion as a CLI command.
+    p = sub.add_parser("preview", help="create an 8-bit contrast-stretched image copy")
+    p.add_argument("src", help="source one-band GeoTIFF")
+    p.add_argument("dst", help="destination preview GeoTIFF")
+    p.add_argument("--percentiles", nargs=2, type=float, default=(2.0, 98.0),
+                   metavar=("LOW", "HIGH"),
+                   help="stretch range percentiles (default: 2 98)")
+    p.add_argument("--sector", nargs=4, type=float, default=None,
+                   metavar=("WEST", "SOUTH", "EAST", "NORTH"),
+                   help="exact EPSG:4326 output bounds")
+    p.add_argument("--self_test", action="store_true",
+                   help="compare the output TIFF and matching PNG pixel arrays")
+
+    # EK (11/24/26): Add recursive SomBench batch preview conversion for CMS.
+    p = sub.add_parser("batch", help="recursively convert all SomBench tiles to CMS preview pairs")
+    p.add_argument("input_dir", nargs="?", default=None,
+                   help="SomBench source folder; omit to select it in a dialog")
+    p.add_argument("out_dir", nargs="?", default=None,
+                   help="CMS preview folder; omit to select it in a dialog")
+    p.add_argument("--percentiles", nargs=2, type=float, default=(2.0, 98.0),
+                   metavar=("LOW", "HIGH"),
+                   help="stretch range percentiles (default: 2 98)")
+    p.add_argument("--no_kml", action="store_true",
+                   help="do not create KML ground overlays")
+
     a = ap.parse_args()
     sel = {k: getattr(a, k, None) for k in ("product_ids", "zones", "bbox", "split")}
     if a.cmd == "inspect":
@@ -676,7 +1253,23 @@ def main():
     elif a.cmd == "tile":
         convert_tile(a.nc, a.tif, a.aspect_degrees)
         print(f"wrote {a.tif}")
-    else:
+    # EK (11/20/26): Route preview requests to the display-only 8-bit writer.
+    elif a.cmd == "preview":
+        create_display_preview(a.src, a.dst, *a.percentiles,
+                               sector=tuple(a.sector) if a.sector else None,
+                               self_test=a.self_test)
+    elif a.cmd == "batch":
+        # EK (11/24/26): Prompt for omitted folders instead of requiring separate file arguments.
+        try:
+            input_dir, out_dir = prompt_batch_directories(a.input_dir, a.out_dir)
+        except (RuntimeError, ValueError) as exc:
+            print(f"Batch cancelled or unavailable: {exc}", file=sys.stderr)
+            sys.exit(2)
+        successful, warnings, failed = batch_sombench_tiles(
+            input_dir, out_dir, *a.percentiles, write_kml=not a.no_kml)
+        if failed:
+            sys.exit(1)
+    elif a.cmd == "warp":
         warp(a.src, a.dst, a.crs, a.categorical or
              os.path.basename(a.src).split("_")[0].lower() in CATEGORICAL)
 

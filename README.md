@@ -1,5 +1,52 @@
 # SomBench-to-CMS Integration
 
+## Setup
+
+Create a Python environment and install the converter dependencies:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+Run the converter with:
+
+```powershell
+python sombench_to_geotiff.py --help
+```
+
+## Example workflow: NAC test tile
+
+Run these commands from the project folder. Each command includes a short description.
+
+```powershell
+# Download the NAC catalog
+Invoke-WebRequest "https://huggingface.co/datasets/nasa-ibm-ai4science/Sombench-pretraining-data/resolve/main/NAC_HighRes/NAC_HighRes.parquet" -OutFile "NAC_HighRes.parquet" 
+
+# Summarize the catalog and check which tile files are local
+python sombench_to_geotiff.py inspect NAC_HighRes.parquet 
+
+# Download the catalog's NAC tiles
+python sombench_to_geotiff.py fetch NAC_HighRes.parquet --modalities NAC 
+
+# Confirm the NAC tiles are present
+python sombench_to_geotiff.py inspect NAC_HighRes.parquet 
+
+# Convert NAC tiles to GeoTIFFs in their native projections
+python sombench_to_geotiff.py convert NAC_HighRes.parquet --modalities NAC --out_dir output_nac 
+
+# Reproject to lunar geographic coordinates with nearest-neighbor sampling to retain source values
+python sombench_to_geotiff.py warp output_nac\nac\M189321511_r15560_c2424.tif output_nac\nac\M189321511_r15560_c2424_lunar_geographic_test.tif --categorical 
+
+# Make a contrast-stretched display copy; use the original for science data
+python sombench_to_geotiff.py preview output_nac\nac\M189321511_r15560_c2424_lunar_geographic_test.tif output_nac\nac\M189321511_r15560_c2424_preview.tif 
+
+# Create a display-only image copy without changing scientific source values.
+python "C:\path\to\sombench_to_geotiff.py" preview "C:\path\to\input_lunar_geographic.tif" "C:\path\to\output_cms_preview.tif"
+```
+
 ## Summary
 
 Serving selected SomBench products to CMS is feasible in principle, but the proposed workflows are architecture suggestions—not validated end-to-end solutions. The main risks are lunar CRS alignment, conversion quality, raster type (imagery versus terrain elevation), and compatibility between CMS and the chosen map-service protocol.
@@ -44,6 +91,23 @@ The flowchart's **acquire → convert/normalize → ingest** outline is a useful
 3. Test imagery display in CMS; separately test whether the DTM changes terrain elevation.
 4. Test the intended service protocol against CMS (classic WMS versus WMTS/OGC Tiles).
 5. Measure storage and response performance before scaling up.
+
+## SomBench to GeoTIFF Converter (`sombench_to_geotiff.py`)
+
+This repository includes a Python script for processing SomBench tiles and preparing them for CMS ingestion.
+
+### Key Features
+* **Format Conversion:** Converts SomBench tiles into georeferenced GeoTIFFs with correct band descriptions, no-data values, and metadata (Source, Modality, LTM Code).
+* **Footprint Generation:** Extracts bounding coordinates and generates `.geojson` and `.kml` footprints to easily visualize tile extents and coverage.
+* **Mosaicking:** Includes a mosaic mode to group tiles by Coordinate Reference System (CRS) and merge them together based on a selected pixel rule, circumventing the need for complex computer vision registration when tiles align using metadata.
+
+### Usage
+*(Note: Ensure you have the required Python dependencies installed, such as `rasterio` and `numpy`)*
+
+Run the converter via the command line:
+```bash
+python sombench_to_geotiff.py <arguments>
+```
 
 ## References
 
