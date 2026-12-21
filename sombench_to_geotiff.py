@@ -71,6 +71,26 @@ python sombench_to_geotiff.py batch
 # Create a display-only image copy without changing scientific source values.
 python "C:\\path\\to\\sombench_to_geotiff.py" preview "C:\\path\\to\\input_lunar_geographic.tif" "C:\\path\\to\\output_cms_preview.tif"
 
+
+High-Level Procedure
+File: CMS Pipeline - SomBench Tile Ingestion into CMS
+
+A. Select the SomBench input folder and CMS preview output folder.
+(Via command-line arguments or GUI dialog)
+
+B. Batch-discover SomBench tiles recursively within the input directory.
+
+C. Load each netCDF tile data and extract spatial coordinates/CRS.
+
+D. Apply contrast stretching using low and high percentiles.
+
+E. Generate and save georeferenced GeoTIFFs with metadata tags.
+
+F. Generate KML ground overlays (unless disabled).
+
+G. Report summary of successful processes, warnings, and failures.
+
+
 """
 
 import argparse
@@ -407,6 +427,7 @@ def fetch(catalog, root=None, modalities=None, base_url=None, include_metadata=F
 # ---------------------------------------------------------------------------
 # Reading and writing tiles
 # ---------------------------------------------------------------------------
+# Step C. Load netCDF pixels, coordinate vectors, and CRS.
 def read_tile(path):
     """Return (array[bands, rows, cols], transform, rasterio CRS, band_names)."""
     import hdf5plugin  # noqa: F401  registers the Bitshuffle/LZ4 HDF5 filter
@@ -693,6 +714,7 @@ def validate_preview(dst_path, west, south, east, north, tol=1e-9):
 
 
 # EK (11/20/26): Create a display-only RGB preview without changing scientific source values.
+# Implements Steps C, D, and E of the SomBench ingestion flow.
 def create_display_preview(src_path, dst_path, low_percentile=2.0,
                            high_percentile=98.0, sector=None, self_test=False,
                            metadata_tags=None):
@@ -711,6 +733,7 @@ def create_display_preview(src_path, dst_path, low_percentile=2.0,
         raise ValueError("preview destination must differ from the source file")
 
     try:
+        # Step C. Read source pixels and embedded spatial metadata.
         with rasterio.open(src_path) as src:
             if src.count != 1:
                 raise ValueError(f"{src_path}: display preview requires exactly one raster band")
@@ -721,6 +744,7 @@ def create_display_preview(src_path, dst_path, low_percentile=2.0,
             if not valid.any():
                 raise ValueError(f"{src_path}: no valid pixels to stretch")
 
+            # Step D. Apply the configured low/high percentile contrast stretch.
             low, high = np.percentile(values[valid], [low_percentile, high_percentile])
             if not high > low:
                 raise ValueError(f"{src_path}: selected percentile range has no contrast")
@@ -772,6 +796,7 @@ def create_display_preview(src_path, dst_path, low_percentile=2.0,
                 )
             rgb = np.repeat(gray_target[np.newaxis, :, :], 3, axis=0)
 
+            # Step E. Write the georeferenced preview and attach its metadata tags.
             os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
             # EK (11/24/26): Preserve nodata=0 only when the source explicitly defines zero as missing.
             profile = dict(
@@ -919,6 +944,7 @@ def write_preview_kml(preview_tif, preview_png, left, bottom, right, top,
 
 
 # EK (11/24/26): Create a projected/netCDF display preview without routing it through elevation tools.
+# Implements Steps D and E of the SomBench ingestion flow.
 def create_preview_from_array(src_path, dst_path, data, transform, crs,
                               low_percentile=2.0, high_percentile=98.0,
                               metadata_tags=None):
@@ -934,6 +960,8 @@ def create_preview_from_array(src_path, dst_path, data, transform, crs,
     valid = np.isfinite(values)
     if not np.any(valid):
         raise ValueError(f"{src_path}: no valid pixels to stretch")
+    
+    # Step D. Apply the configured low/high percentile contrast stretch.
     low, high = np.percentile(values[valid], [low_percentile, high_percentile])
     if not high > low:
         raise ValueError(f"{src_path}: selected percentile range has no contrast")
@@ -982,6 +1010,8 @@ def create_preview_from_array(src_path, dst_path, data, transform, crs,
                   resampling=Resampling.nearest)
 
     rgb = np.repeat(gray_target[np.newaxis, :, :], 3, axis=0)
+    
+    # Step E. Write the georeferenced preview and attach its metadata tags.
     os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
     profile = dict(driver="GTiff", height=height, width=width, count=3,
                    dtype="uint8", crs=dst_crs, transform=dst_transform,
@@ -1057,10 +1087,12 @@ def prompt_batch_directories(input_dir=None, out_dir=None):
 
 
 # EK (11/24/26): Batch-discover, preview, and summarize SomBench tiles recursively.
+# Implements Steps B-G of the SomBench ingestion flow; main() handles Step A.
 def batch_sombench_tiles(input_dir, out_dir, low_percentile=2.0,
                          high_percentile=98.0, write_kml=True):
     import rasterio
 
+    # Step B. Recursively discover supported SomBench tiles beneath the input folder.
     sources = discover_sombench_tiles(input_dir)
     print(f"Batch input: {os.path.abspath(input_dir)}")
     print(f"Total tiles discovered: {len(sources)}")
@@ -1117,16 +1149,22 @@ def batch_sombench_tiles(input_dir, out_dir, low_percentile=2.0,
             }
             lower = path.lower()
             if lower.endswith((".nc", ".nc4", ".h5", ".hdf5")):
+                # Step C. Load netCDF pixels, coordinates, and CRS.
                 data, transform, crs, names = read_tile(path)
                 if data.shape[0] > 1:
                     warnings += 1
                     print(f"warning: {path}: multi-band source; using band 1 "
                           f"({names[0] if names else 'band_1'}) for RGB preview",
                           file=sys.stderr)
+                # Step D. Apply percentile contrast stretching.
+                # Step E. Write the georeferenced preview and metadata tags.
                 dst, png = create_preview_from_array(
                     path, dst, data, transform, crs,
                     low_percentile, high_percentile, tags)
             else:
+                # Step C. Read GeoTIFF pixels and embedded spatial metadata.
+                # Step D. Apply percentile contrast stretching.
+                # Step E. Write the georeferenced preview and metadata tags.
                 dst = create_display_preview(
                     path, dst, low_percentile, high_percentile,
                     self_test=True, metadata_tags=tags)
@@ -1135,6 +1173,8 @@ def batch_sombench_tiles(input_dir, out_dir, low_percentile=2.0,
                 png = os.path.splitext(dst)[0] + ".png"
 
             successful += 1
+
+            # Step F. Generate a KML ground overlay unless KML output was disabled.
             if write_kml:
                 with rasterio.open(dst) as preview:
                     left, bottom, right, top = (preview.bounds.left, preview.bounds.bottom,
@@ -1145,6 +1185,7 @@ def batch_sombench_tiles(input_dir, out_dir, low_percentile=2.0,
             failed += 1
             print(f"FAIL {path}: {exc}", file=sys.stderr)
 
+    # Step G. Report successful processes, warnings, and failures.
     print("Batch summary:")
     print(f"  Total tiles discovered: {len(sources)}")
     print(f"  Successfully processed: {successful}")
@@ -1260,6 +1301,7 @@ def main():
                                self_test=a.self_test)
     elif a.cmd == "batch":
         # EK (11/24/26): Prompt for omitted folders instead of requiring separate file arguments.
+        # Step A. Resolve input/output folders from arguments or selection dialogs.                    
         try:
             input_dir, out_dir = prompt_batch_directories(a.input_dir, a.out_dir)
         except (RuntimeError, ValueError) as exc:
